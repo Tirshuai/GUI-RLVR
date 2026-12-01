@@ -1,0 +1,41 @@
+# Byte-compiled / Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Large datasets, model weights, checkpoints, and cache (NEVER commit to GitHub)
+data/
+datasets/
+models/
+checkpoints/
+outputs/
+logs/
+wandb/
+swanlab/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.gguf
+*.parquet
+*.arrow
+*.tar.gz
+*.zip
+
+# Local debug artifacts & secrets
+.env
+*.local.yaml
+debug_vis/
+Miniconda3-*.sh
+.DS_Store
+Thumbs.db
