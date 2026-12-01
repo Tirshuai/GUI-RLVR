@@ -15,6 +15,8 @@ from gui_rlvr.coords import (
 from gui_rlvr.rewards import (
     ParsedAction,
     RewardBreakdown,
+    RewardMode,
+    TargetMode,
     compute_score,
     compute_scores,
     format_reward,
@@ -27,6 +29,8 @@ __all__ = [
     "MIN_PIXELS",
     "ParsedAction",
     "RewardBreakdown",
+    "RewardMode",
+    "TargetMode",
     "bbox_area",
     "bbox_iou",
     "compute_score",

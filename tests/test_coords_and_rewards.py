@@ -67,6 +67,23 @@ class TestRewards(unittest.TestCase):
         spam = "<think>ok</think><answer>click(point=[1,2])</answer><answer>hack</answer>"
         self.assertFalse(parse_model_output(spam).valid_format)
 
+    def test_target_mode_isolation_and_mismatch_guard(self) -> None:
+        point_out = "<think>Clicking the button center.</think><answer>click(point=[120, 120])</answer>"
+        bbox_out = "<think>Locating the button box.</think><answer>bbox=[100, 100, 150, 150]</answer>"
+
+        # Strict point mode rejects bbox outputs; strict bbox mode rejects point outputs.
+        self.assertIsNone(parse_model_output(bbox_out, target_mode="point").point)
+        self.assertIsNone(parse_model_output(point_out, target_mode="bbox").bbox)
+
+        # Auto mode accepts both (for Zero-RL compatibility).
+        self.assertEqual(parse_model_output(bbox_out, target_mode="auto").point, (125.0, 125.0))
+        self.assertEqual(parse_model_output(point_out, target_mode="auto").point, (120.0, 120.0))
+
+        # Running bbox_iou against point-mode ground truth must fail fast.
+        point_gt = {"bbox": [100, 100, 150, 150], "image_size": [500, 500], "target_mode": "point"}
+        with self.assertRaises(ValueError):
+            compute_score(point_out, point_gt, reward_mode="bbox_iou")
+
     def test_binary_and_distance_shaped_rewards(self) -> None:
         gt = {"bbox": [100, 100, 200, 200], "image_size": [1000, 1000]}
         hit_out = "<think>Button is clearly centered inside the form.</think><answer>click(point=[150, 150])</answer>"
@@ -118,6 +135,16 @@ class TestDataPrepAndEval(unittest.TestCase):
             assistant_text = sft_rec["messages"][2]["content"]
             score = compute_score(assistant_text, rl_rec["ground_truth"], reward_mode="binary")
             self.assertAlmostEqual(score.total, 1.0)
+
+            # Verify bbox target_mode alignment end-to-end as well.
+            sft_bbox = build_sft_record(samples[0], target_mode="bbox")
+            rl_bbox = build_rl_record(samples[0], target_mode="bbox")
+            bbox_score = compute_score(
+                sft_bbox["messages"][2]["content"],
+                rl_bbox["ground_truth"],
+                reward_mode="bbox_iou",
+            )
+            self.assertAlmostEqual(bbox_score.total, 1.0)
 
             vis_file = render_debug_overlay(
                 samples[0].image_path,

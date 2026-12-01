@@ -15,6 +15,7 @@ from gui_rlvr.coords import (
 )
 
 RewardMode = Literal["binary", "distance_shaped", "bbox_iou"]
+TargetMode = Literal["point", "bbox", "auto"]
 
 _STRICT_FORMAT_RE = re.compile(
     r"^\s*<think>(?P<think>.*?)</think>\s*<answer>(?P<answer>.*?)</answer>\s*$",
@@ -55,11 +56,13 @@ class RewardBreakdown:
     area_ratio: float | None = None
 
 
-def parse_model_output(completion: str) -> ParsedAction:
+def parse_model_output(completion: str, target_mode: TargetMode = "point") -> ParsedAction:
     """Parse ``<think>...</think><answer>...</answer>`` and extract coordinates.
 
-    Rejects duplicate tags or trailing garbage outside the two XML-like blocks
-    so models cannot game the format reward.
+    Args:
+        completion: Raw model output string.
+        target_mode: ``"point"`` (strict click point), ``"bbox"`` (strict 4-coord box),
+            or ``"auto"`` (accept either bbox or point, useful for Zero-RL base models).
     """
     match = _STRICT_FORMAT_RE.match(completion)
     if not match:
@@ -75,17 +78,34 @@ def parse_model_output(completion: str) -> ParsedAction:
     bbox: tuple[float, float, float, float] | None = None
     point: tuple[float, float] | None = None
 
-    bbox_match = _BBOX_RE.search(answer)
-    if bbox_match:
-        nums = [float(g) for g in bbox_match.groups() if g is not None]
-        x1, y1, x2, y2 = nums
-        bbox = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
-        point = (0.5 * (bbox[0] + bbox[2]), 0.5 * (bbox[1] + bbox[3]))
+    if target_mode == "point":
+        # Guard against matching the first two numbers inside a 4-coord bbox by checking _BBOX_RE first.
+        if not _BBOX_RE.search(answer):
+            pt_match = _POINT_RE.search(answer)
+            if pt_match:
+                nums = [float(g) for g in pt_match.groups() if g is not None]
+                point = (nums[0], nums[1])
+    elif target_mode == "bbox":
+        bbox_match = _BBOX_RE.search(answer)
+        if bbox_match:
+            nums = [float(g) for g in bbox_match.groups() if g is not None]
+            x1, y1, x2, y2 = nums
+            bbox = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+            point = (0.5 * (bbox[0] + bbox[2]), 0.5 * (bbox[1] + bbox[3]))
+    elif target_mode == "auto":
+        bbox_match = _BBOX_RE.search(answer)
+        if bbox_match:
+            nums = [float(g) for g in bbox_match.groups() if g is not None]
+            x1, y1, x2, y2 = nums
+            bbox = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+            point = (0.5 * (bbox[0] + bbox[2]), 0.5 * (bbox[1] + bbox[3]))
+        else:
+            pt_match = _POINT_RE.search(answer)
+            if pt_match:
+                nums = [float(g) for g in pt_match.groups() if g is not None]
+                point = (nums[0], nums[1])
     else:
-        pt_match = _POINT_RE.search(answer)
-        if pt_match:
-            nums = [float(g) for g in pt_match.groups() if g is not None]
-            point = (nums[0], nums[1])
+        raise ValueError(f"Unsupported target_mode: {target_mode}")
 
     return ParsedAction(
         valid_format=True,
@@ -112,6 +132,7 @@ def compute_score(
     ground_truth: dict[str, Any],
     *,
     reward_mode: RewardMode = "binary",
+    target_mode: TargetMode | None = None,
     format_weight: float = 0.2,
     accuracy_weight: float = 0.8,
     distance_decay: float = 8.0,
@@ -127,8 +148,21 @@ def compute_score(
         reward_mode: ``"binary"`` (point-in-bbox), ``"distance_shaped"``
             (smooth center-distance reward on near misses), or ``"bbox_iou"``
             (IoU with anti-oversized-box penalty).
+        target_mode: Expected output format (``"point"``, ``"bbox"``, or ``"auto"``).
+            Defaults to ``"bbox"`` when ``reward_mode == "bbox_iou"``, else ``"point"``.
     """
-    parsed = parse_model_output(predict_str)
+    resolved_target: TargetMode = (
+        target_mode
+        or ground_truth.get("target_mode")
+        or ("bbox" if reward_mode == "bbox_iou" else "point")
+    )
+    if reward_mode == "bbox_iou" and resolved_target == "point":
+        raise ValueError(
+            "Configuration mismatch: reward_mode='bbox_iou' requires target_mode='bbox' (or 'auto'), "
+            "got target_mode='point'."
+        )
+
+    parsed = parse_model_output(predict_str, target_mode=resolved_target)
     fmt = format_reward(parsed, min_thought_chars=min_thought_chars)
     gt_bbox: Sequence[float] = ground_truth["bbox"]
 

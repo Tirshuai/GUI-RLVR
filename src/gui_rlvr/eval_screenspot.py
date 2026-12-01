@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from gui_rlvr.coords import point_in_bbox
-from gui_rlvr.rewards import parse_model_output
+from gui_rlvr.rewards import TargetMode, parse_model_output
 
 
 @dataclass(frozen=True)
@@ -27,7 +27,10 @@ class EvalSummary:
         return self.hit_count / self.total if self.total else 0.0
 
 
-def evaluate_predictions(records: Iterable[dict[str, Any]]) -> EvalSummary:
+def evaluate_predictions(
+    records: Iterable[dict[str, Any]],
+    target_mode: TargetMode = "point",
+) -> EvalSummary:
     """Evaluate model predictions against ground-truth bounding boxes.
 
     Each record expects:
@@ -47,7 +50,7 @@ def evaluate_predictions(records: Iterable[dict[str, Any]]) -> EvalSummary:
             bucket[platform] = [0, 0]  # [hits, count]
         bucket[platform][1] += 1
 
-        parsed = parse_model_output(rec["prediction"])
+        parsed = parse_model_output(rec["prediction"], target_mode=target_mode)
         if parsed.valid_format and parsed.point is not None:
             valid_cnt += 1
             if point_in_bbox(parsed.point, rec["bbox"]):
@@ -66,7 +69,7 @@ def evaluate_predictions(records: Iterable[dict[str, Any]]) -> EvalSummary:
     )
 
 
-def evaluate_jsonl(path: Path) -> EvalSummary:
+def evaluate_jsonl(path: Path, target_mode: TargetMode = "point") -> EvalSummary:
     with path.open("r", encoding="utf-8") as f:
         records = [json.loads(line) for line in f if line.strip()]
-    return evaluate_predictions(records)
+    return evaluate_predictions(records, target_mode=target_mode)

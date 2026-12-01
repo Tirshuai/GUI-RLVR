@@ -6,7 +6,7 @@ import argparse
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Literal, Sequence
 
 import pandas as pd
 from PIL import Image, ImageDraw
@@ -22,11 +22,31 @@ from gui_rlvr.coords import (
 # Cap GUI screenshots around ~1.0MP (1280 * 28 * 28) by default for fast 3B training.
 DEFAULT_GUI_MAX_PIXELS = 1280 * IMAGE_FACTOR * IMAGE_FACTOR
 
-SYSTEM_PROMPT = (
+TargetFormat = Literal["point", "bbox"]
+
+SYSTEM_PROMPT_POINT = (
     "You are a GUI grounding assistant. Given a screenshot and a user instruction, "
     "briefly reason about the target UI element inside <think>...</think>, then output "
     "the click coordinate on the resized image inside <answer>click(point=[x, y])</answer>."
 )
+
+SYSTEM_PROMPT_BBOX = (
+    "You are a GUI grounding assistant. Given a screenshot and a user instruction, "
+    "briefly reason about the target UI element inside <think>...</think>, then output "
+    "the bounding box on the resized image inside <answer>bbox=[x1, y1, x2, y2]</answer>."
+)
+
+# Backward-compatible default alias (Point Grounding).
+SYSTEM_PROMPT = SYSTEM_PROMPT_POINT
+
+
+def get_system_prompt(target_mode: TargetFormat = "point") -> str:
+    """Return the system prompt aligned with ``target_mode`` ('point' or 'bbox')."""
+    if target_mode == "point":
+        return SYSTEM_PROMPT_POINT
+    if target_mode == "bbox":
+        return SYSTEM_PROMPT_BBOX
+    raise ValueError(f"Unsupported target_mode: {target_mode}")
 
 
 @dataclass(frozen=True)
@@ -73,22 +93,34 @@ def resolve_resized_bbox(
 def build_sft_record(
     sample: RawGuiSample,
     max_pixels: int = DEFAULT_GUI_MAX_PIXELS,
+    target_mode: TargetFormat = "point",
 ) -> dict[str, Any]:
     """Build one ms-swift compatible multimodal SFT record."""
     _, (resized_w, resized_h), mapped_bbox = resolve_resized_bbox(sample, max_pixels=max_pixels)
     cx = round(0.5 * (mapped_bbox[0] + mapped_bbox[2]))
     cy = round(0.5 * (mapped_bbox[1] + mapped_bbox[3]))
+    system_prompt = get_system_prompt(target_mode)
+
+    if target_mode == "point":
+        loc_desc = f"around ({cx}, {cy})"
+        answer_str = f"click(point=[{cx}, {cy}])"
+    elif target_mode == "bbox":
+        x1, y1, x2, y2 = (round(v) for v in mapped_bbox)
+        loc_desc = f"within bounding box [{x1}, {y1}, {x2}, {y2}]"
+        answer_str = f"bbox=[{x1}, {y1}, {x2}, {y2}]"
+    else:
+        raise ValueError(f"Unsupported target_mode: {target_mode}")
 
     thought = sample.thought or (
         f"The instruction asks for '{sample.instruction}'. "
-        f"Inspecting the UI layout on the {resized_w}x{resized_h} screen, the target element is located around ({cx}, {cy})."
+        f"Inspecting the UI layout on the {resized_w}x{resized_h} screen, the target element is located {loc_desc}."
     )
-    response = f"<think>\n{thought}\n</think>\n<answer>\nclick(point=[{cx}, {cy}])\n</answer>"
+    response = f"<think>\n{thought}\n</think>\n<answer>\n{answer_str}\n</answer>"
 
     return {
         "id": sample.sample_id,
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": f"<image>\nLocate and click: {sample.instruction}"},
             {"role": "assistant", "content": response},
         ],
@@ -96,6 +128,7 @@ def build_sft_record(
         "meta": {
             "resized_size": [resized_w, resized_h],
             "bbox": list(mapped_bbox),
+            "target_mode": target_mode,
         },
     }
 
@@ -103,19 +136,22 @@ def build_sft_record(
 def build_rl_record(
     sample: RawGuiSample,
     max_pixels: int = DEFAULT_GUI_MAX_PIXELS,
+    target_mode: TargetFormat = "point",
 ) -> dict[str, Any]:
     """Build one EasyR1 / verl compatible RLVR prompt record."""
     _, (resized_w, resized_h), mapped_bbox = resolve_resized_bbox(sample, max_pixels=max_pixels)
+    system_prompt = get_system_prompt(target_mode)
     return {
         "id": sample.sample_id,
         "prompt": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": f"<image>\nLocate and click: {sample.instruction}"},
         ],
         "images": [str(sample.image_path)],
         "ground_truth": {
             "bbox": list(mapped_bbox),
             "image_size": [resized_w, resized_h],
+            "target_mode": target_mode,
         },
     }
 
@@ -195,13 +231,14 @@ def export_datasets(
     rl_parquet_path: Path,
     vis_dir: Path | None = None,
     max_pixels: int = DEFAULT_GUI_MAX_PIXELS,
+    target_mode: TargetFormat = "point",
 ) -> tuple[int, int, bool]:
     """Export SFT JSONL, RL JSONL (+ Parquet when pyarrow/fastparquet is installed), and overlays."""
     sft_jsonl_path.parent.mkdir(parents=True, exist_ok=True)
     rl_parquet_path.parent.mkdir(parents=True, exist_ok=True)
 
-    sft_rows = [build_sft_record(s, max_pixels=max_pixels) for s in samples]
-    rl_rows = [build_rl_record(s, max_pixels=max_pixels) for s in samples]
+    sft_rows = [build_sft_record(s, max_pixels=max_pixels, target_mode=target_mode) for s in samples]
+    rl_rows = [build_rl_record(s, max_pixels=max_pixels, target_mode=target_mode) for s in samples]
 
     with sft_jsonl_path.open("w", encoding="utf-8") as f:
         for row in sft_rows:
@@ -241,6 +278,7 @@ def main() -> None:
     parser.add_argument("--create-sample", action="store_true", help="Generate synthetic local smoke samples.")
     parser.add_argument("--data-dir", type=Path, default=Path("data/samples"))
     parser.add_argument("--vis-out", type=Path, default=Path("debug_vis"))
+    parser.add_argument("--target-mode", choices=["point", "bbox"], default="point")
     args = parser.parse_args()
 
     if args.create_sample:
@@ -250,6 +288,7 @@ def main() -> None:
             sft_jsonl_path=args.data_dir / "sft_smoke.jsonl",
             rl_parquet_path=args.data_dir / "rl_smoke.parquet",
             vis_dir=args.vis_out,
+            target_mode=args.target_mode,
         )
         fmt = "Parquet+JSONL" if wrote_parquet else "JSONL (install pyarrow for Parquet)"
         print(f"Exported {n_sft} SFT rows, {n_rl} RL rows ({fmt}), and overlays in {args.vis_out}")
