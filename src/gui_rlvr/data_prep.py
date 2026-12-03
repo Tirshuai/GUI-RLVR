@@ -187,6 +187,16 @@ def build_rl_record(
         },
     }
 
+
+def to_swift_rl_record(rl_record: dict[str, Any]) -> dict[str, Any]:
+    """Convert an EasyR1 RL record into ms-swift GRPO JSONL format (messages + solution)."""
+    return {
+        "id": rl_record["id"],
+        "messages": rl_record["prompt"],
+        "images": rl_record["images"],
+        "solution": json.dumps(rl_record["ground_truth"], ensure_ascii=False),
+    }
+
 #绘制便于查看的图片，把参考答案框，预测框，预测中心点画出来。
 def render_debug_overlay(
     image_path: Path,
@@ -287,6 +297,11 @@ def export_datasets(
     with rl_jsonl_path.open("w", encoding="utf-8") as f:
         for row in rl_rows:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    swift_rl_jsonl_path = rl_parquet_path.with_name(f"{rl_parquet_path.stem}_swift.jsonl")
+    with swift_rl_jsonl_path.open("w", encoding="utf-8") as f:
+        for row in rl_rows:
+            f.write(json.dumps(to_swift_rl_record(row), ensure_ascii=False) + "\n")
 
     wrote_parquet = False
     try:

@@ -1,0 +1,52 @@
+# Stage 2: EasyR1 / verl GRPO configuration template (1x 48GB or 2x 24GB GPU)
+# Override GUI_REWARD_MODE=binary or distance_shaped when launching EasyR1:
+#   GUI_REWARD_MODE=distance_shaped python3 -m verl.trainer.main config=configs/grpo_easyr1_3b.yaml
+
+data:
+  train_files: data/processed/guir1_rl_train.parquet
+  val_files: data/processed/guir1_rl_val.parquet
+  prompt_key: prompt
+  answer_key: ground_truth
+  image_key: images
+  max_prompt_length: 2048
+  max_response_length: 128
+  rollout_batch_size: 64
+  val_batch_size: 64
+  max_pixels: 1003520
+  min_pixels: 3136
+
+algorithm:
+  adv_estimator: grpo
+  kl_coef: 0.04
+
+worker:
+  actor:
+    global_batch_size: 32
+    micro_batch_size_per_device_for_update: 2
+    micro_batch_size_per_device_for_experience: 4
+    max_grad_norm: 1.0
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.2
+    model:
+      model_path: /mnt/d/Research/runtime/models/Qwen2.5-VL-3B-Instruct
+      enable_gradient_checkpointing: true
+    optim:
+      lr: 1.0e-6
+      weight_decay: 1.0e-2
+  rollout:
+    n: 8
+    temperature: 0.9
+    top_p: 0.95
+    gpu_memory_utilization: 0.5
+    tensor_parallel_size: 1
+  reward:
+    reward_type: batch
+    reward_function: ./plugins/easyr1_reward.py:compute_score
+
+trainer:
+  total_episodes: 3
+  n_gpus_per_node: 1
+  nnodes: 1
+  save_freq: 20
+  test_freq: 10
+  experiment_name: qwen25vl_3b_gui_grpo_fast
