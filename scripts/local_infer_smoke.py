@@ -52,21 +52,22 @@ def main() -> None:
     parser.add_argument("--save-jsonl", type=Path, default=Path("outputs/local_eval_preds.jsonl"))
     parser.add_argument("--vis-out", type=Path, default=Path("debug_vis/local_infer"))
     parser.add_argument("--vis-limit", type=int, default=15, help="Max normal overlays to save (errors always saved).")
+    parser.add_argument("--no-4bit", action="store_true", help="Load full bfloat16 weights (recommended on 24GB/48GB cloud GPUs).")
     parser.add_argument("--print-full-raw", action="store_true", help="Print full raw model text to stdout.")
     args = parser.parse_args()
 
-    bnb_config = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_compute_dtype=torch.bfloat16,
-    )
-    print(f"Loading 4-bit model from {args.model_path} ...")
-    model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-        args.model_path,
-        quantization_config=bnb_config,
-        device_map="auto",
-        torch_dtype=torch.bfloat16,
-    )
+    load_kwargs: dict = {"device_map": "auto", "torch_dtype": torch.bfloat16}
+    if args.no_4bit:
+        print(f"Loading bfloat16 model from {args.model_path} ...")
+    else:
+        load_kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.bfloat16,
+        )
+        print(f"Loading 4-bit model from {args.model_path} ...")
+
+    model = Qwen2_5_VLForConditionalGeneration.from_pretrained(args.model_path, **load_kwargs)
     if args.adapter_path is not None:
         from peft import PeftModel
 
