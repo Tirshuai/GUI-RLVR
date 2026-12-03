@@ -1,5 +1,11 @@
 """GUI-RLVR: GUI Grounding Post-Training toolkit."""
 
+from gui_rlvr.adapters import (
+    load_guir1_records,
+    load_screenspot_v2_records,
+    parse_bbox_field,
+    xywh_to_xyxy,
+)
 from gui_rlvr.coords import (
     IMAGE_FACTOR,
     MAX_PIXELS,
@@ -12,22 +18,33 @@ from gui_rlvr.coords import (
     scale_point,
     smart_resize,
 )
+from gui_rlvr.eval_screenspot import (
+    EvalSummary,
+    evaluate_jsonl,
+    evaluate_predictions,
+    format_eval_report,
+    sample_balanced_records,
+)
 from gui_rlvr.rewards import (
     ParsedAction,
+    ReasoningMode,
     RewardBreakdown,
     RewardMode,
     TargetMode,
     compute_score,
     compute_scores,
+    extract_raw_coords,
     format_reward,
     parse_model_output,
 )
 
 __all__ = [
+    "EvalSummary",
     "IMAGE_FACTOR",
     "MAX_PIXELS",
     "MIN_PIXELS",
     "ParsedAction",
+    "ReasoningMode",
     "RewardBreakdown",
     "RewardMode",
     "TargetMode",
@@ -35,11 +52,20 @@ __all__ = [
     "bbox_iou",
     "compute_score",
     "compute_scores",
+    "evaluate_jsonl",
+    "evaluate_predictions",
+    "extract_raw_coords",
+    "format_eval_report",
     "format_reward",
+    "load_guir1_records",
+    "load_screenspot_v2_records",
     "normalized_center_distance",
+    "parse_bbox_field",
     "parse_model_output",
     "point_in_bbox",
+    "sample_balanced_records",
     "scale_bbox",
     "scale_point",
     "smart_resize",
+    "xywh_to_xyxy",
 ]

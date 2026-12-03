@@ -16,11 +16,17 @@ from gui_rlvr.coords import (
 
 RewardMode = Literal["binary", "distance_shaped", "bbox_iou"]
 TargetMode = Literal["point", "bbox", "auto"]
+ReasoningMode = Literal["fast", "cot"]
 
-_STRICT_FORMAT_RE = re.compile(
+_COT_FORMAT_RE = re.compile(
     r"^\s*<think>(?P<think>.*?)</think>\s*<answer>(?P<answer>.*?)</answer>\s*$",
     re.DOTALL,
 )
+_FAST_FORMAT_RE = re.compile(
+    r"^\s*<answer>(?P<answer>.*?)</answer>\s*$",
+    re.DOTALL,
+)
+_ANSWER_EXTRACT_RE = re.compile(r"<answer>(?P<answer>.*?)</answer>", re.DOTALL)
 _POINT_RE = re.compile(
     r"point\s*=\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]"
     r"|\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]"
@@ -56,57 +62,81 @@ class RewardBreakdown:
     area_ratio: float | None = None
 
 
-def parse_model_output(completion: str, target_mode: TargetMode = "point") -> ParsedAction:
-    """Parse ``<think>...</think><answer>...</answer>`` and extract coordinates.
-
-    Args:
-        completion: Raw model output string.
-        target_mode: ``"point"`` (strict click point), ``"bbox"`` (strict 4-coord box),
-            or ``"auto"`` (accept either bbox or point, useful for Zero-RL base models).
-    """
-    match = _STRICT_FORMAT_RE.match(completion)
-    if not match:
-        return ParsedAction(valid_format=False, thought="", answer="")
-
-    thought = match.group("think").strip()
-    answer = match.group("answer").strip()
-
-    # Reject nested/duplicated tags inside think or answer blocks.
-    if any(tag in thought or tag in answer for tag in ("<think>", "</think>", "<answer>", "</answer>")):
-        return ParsedAction(valid_format=False, thought=thought, answer=answer)
-
+def _extract_coords_from_text(
+    text: str,
+    target_mode: TargetMode,
+) -> tuple[tuple[float, float] | None, tuple[float, float, float, float] | None]:
+    """Extract point and/or bbox from answer text according to ``target_mode``."""
     bbox: tuple[float, float, float, float] | None = None
     point: tuple[float, float] | None = None
 
     if target_mode == "point":
-        # Guard against matching the first two numbers inside a 4-coord bbox by checking _BBOX_RE first.
-        if not _BBOX_RE.search(answer):
-            pt_match = _POINT_RE.search(answer)
+        if not _BBOX_RE.search(text):
+            pt_match = _POINT_RE.search(text)
             if pt_match:
                 nums = [float(g) for g in pt_match.groups() if g is not None]
                 point = (nums[0], nums[1])
     elif target_mode == "bbox":
-        bbox_match = _BBOX_RE.search(answer)
+        bbox_match = _BBOX_RE.search(text)
         if bbox_match:
             nums = [float(g) for g in bbox_match.groups() if g is not None]
             x1, y1, x2, y2 = nums
             bbox = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
             point = (0.5 * (bbox[0] + bbox[2]), 0.5 * (bbox[1] + bbox[3]))
     elif target_mode == "auto":
-        bbox_match = _BBOX_RE.search(answer)
+        bbox_match = _BBOX_RE.search(text)
         if bbox_match:
             nums = [float(g) for g in bbox_match.groups() if g is not None]
             x1, y1, x2, y2 = nums
             bbox = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
             point = (0.5 * (bbox[0] + bbox[2]), 0.5 * (bbox[1] + bbox[3]))
         else:
-            pt_match = _POINT_RE.search(answer)
+            pt_match = _POINT_RE.search(text)
             if pt_match:
                 nums = [float(g) for g in pt_match.groups() if g is not None]
                 point = (nums[0], nums[1])
     else:
         raise ValueError(f"Unsupported target_mode: {target_mode}")
 
+    return point, bbox
+
+
+def extract_raw_coords(
+    completion: str,
+    target_mode: TargetMode = "point",
+) -> tuple[tuple[float, float] | None, tuple[float, float, float, float] | None]:
+    """Best-effort coordinate extraction (ignoring strict tag checks) for diagnostic eval."""
+    ans_match = _ANSWER_EXTRACT_RE.search(completion)
+    snippet = ans_match.group("answer").strip() if ans_match else completion
+    return _extract_coords_from_text(snippet, target_mode=target_mode)
+
+
+def parse_model_output(
+    completion: str,
+    target_mode: TargetMode = "point",
+    reasoning_mode: ReasoningMode = "fast",
+) -> ParsedAction:
+    """Parse completion under strict ``fast`` (<answer> only) or ``cot`` (<think>+<answer>) format."""
+    if reasoning_mode == "fast":
+        match = _FAST_FORMAT_RE.match(completion)
+        if not match:
+            return ParsedAction(valid_format=False, thought="", answer="")
+        thought = ""
+        answer = match.group("answer").strip()
+    elif reasoning_mode == "cot":
+        match = _COT_FORMAT_RE.match(completion)
+        if not match:
+            return ParsedAction(valid_format=False, thought="", answer="")
+        thought = match.group("think").strip()
+        answer = match.group("answer").strip()
+    else:
+        raise ValueError(f"Unsupported reasoning_mode: {reasoning_mode}")
+
+    # Reject nested or duplicated XML-like tags inside blocks.
+    if any(tag in thought or tag in answer for tag in ("<think>", "</think>", "<answer>", "</answer>")):
+        return ParsedAction(valid_format=False, thought=thought, answer=answer)
+
+    point, bbox = _extract_coords_from_text(answer, target_mode=target_mode)
     return ParsedAction(
         valid_format=True,
         thought=thought,
@@ -116,11 +146,15 @@ def parse_model_output(completion: str, target_mode: TargetMode = "point") -> Pa
     )
 
 
-def format_reward(parsed: ParsedAction, min_thought_chars: int = 8) -> float:
-    """Return 1.0 when structure is strict and reasoning is non-trivial, else 0.0."""
+def format_reward(
+    parsed: ParsedAction,
+    min_thought_chars: int = 8,
+    reasoning_mode: ReasoningMode = "fast",
+) -> float:
+    """Return 1.0 when structure matches ``reasoning_mode`` and coordinates are parsed."""
     if not parsed.valid_format:
         return 0.0
-    if len(parsed.thought) < min_thought_chars:
+    if reasoning_mode == "cot" and len(parsed.thought) < min_thought_chars:
         return 0.0
     if parsed.point is None and parsed.bbox is None:
         return 0.0
@@ -133,6 +167,7 @@ def compute_score(
     *,
     reward_mode: RewardMode = "binary",
     target_mode: TargetMode | None = None,
+    reasoning_mode: ReasoningMode | None = None,
     format_weight: float = 0.2,
     accuracy_weight: float = 0.8,
     distance_decay: float = 8.0,
@@ -145,11 +180,9 @@ def compute_score(
         predict_str: Raw model completion text.
         ground_truth: Dict containing ``bbox`` ([x1, y1, x2, y2]) and optionally
             ``image_size`` ([width, height], required for ``distance_shaped``).
-        reward_mode: ``"binary"`` (point-in-bbox), ``"distance_shaped"``
-            (smooth center-distance reward on near misses), or ``"bbox_iou"``
-            (IoU with anti-oversized-box penalty).
-        target_mode: Expected output format (``"point"``, ``"bbox"``, or ``"auto"``).
-            Defaults to ``"bbox"`` when ``reward_mode == "bbox_iou"``, else ``"point"``.
+        reward_mode: ``"binary"``, ``"distance_shaped"``, or ``"bbox_iou"``.
+        target_mode: ``"point"``, ``"bbox"``, or ``"auto"``.
+        reasoning_mode: ``"fast"`` (<answer> only) or ``"cot"`` (<think>+<answer>).
     """
     resolved_target: TargetMode = (
         target_mode
@@ -162,8 +195,18 @@ def compute_score(
             "got target_mode='point'."
         )
 
-    parsed = parse_model_output(predict_str, target_mode=resolved_target)
-    fmt = format_reward(parsed, min_thought_chars=min_thought_chars)
+    resolved_reasoning: ReasoningMode = reasoning_mode or ground_truth.get("reasoning_mode", "fast")
+
+    parsed = parse_model_output(
+        predict_str,
+        target_mode=resolved_target,
+        reasoning_mode=resolved_reasoning,
+    )
+    fmt = format_reward(
+        parsed,
+        min_thought_chars=min_thought_chars,
+        reasoning_mode=resolved_reasoning,
+    )
     gt_bbox: Sequence[float] = ground_truth["bbox"]
 
     acc = 0.0

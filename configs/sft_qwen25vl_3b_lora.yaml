@@ -3,7 +3,7 @@
 #   swift sft --config configs/sft_qwen25vl_3b_lora.yaml
 
 model: Qwen/Qwen2.5-VL-3B-Instruct
-train_type: lora
+tuner_type: lora
 torch_dtype: bfloat16
 
 dataset:

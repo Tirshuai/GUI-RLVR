@@ -18,35 +18,58 @@ from gui_rlvr.coords import (
     scale_bbox,
     smart_resize,
 )
+from gui_rlvr.rewards import ReasoningMode
 
 # Cap GUI screenshots around ~1.0MP (1280 * 28 * 28) by default for fast 3B training.
 DEFAULT_GUI_MAX_PIXELS = 1280 * IMAGE_FACTOR * IMAGE_FACTOR
 
 TargetFormat = Literal["point", "bbox"]
 
-SYSTEM_PROMPT_POINT = (
-    "You are a GUI grounding assistant. Given a screenshot and a user instruction, "
-    "briefly reason about the target UI element inside <think>...</think>, then output "
-    "the click coordinate on the resized image inside <answer>click(point=[x, y])</answer>."
-)
+_SYSTEM_PROMPTS: dict[tuple[TargetFormat, ReasoningMode], str] = {
+    ("point", "fast"): (
+        "You are a GUI grounding assistant. Given a screenshot and a user instruction, "
+        "directly output the click coordinate on the resized image inside "
+        "<answer>click(point=[x, y])</answer> without extra reasoning."
+    ),
+    ("point", "cot"): (
+        "You are a GUI grounding assistant. Given a screenshot and a user instruction, "
+        "briefly reason about the target UI element inside <think>...</think>, then output "
+        "the click coordinate on the resized image inside <answer>click(point=[x, y])</answer>."
+    ),
+    ("bbox", "fast"): (
+        "You are a GUI grounding assistant. Given a screenshot and a user instruction, "
+        "directly output the bounding box on the resized image inside "
+        "<answer>bbox=[x1, y1, x2, y2]</answer> without extra reasoning."
+    ),
+    ("bbox", "cot"): (
+        "You are a GUI grounding assistant. Given a screenshot and a user instruction, "
+        "briefly reason about the target UI element inside <think>...</think>, then output "
+        "the bounding box on the resized image inside <answer>bbox=[x1, y1, x2, y2]</answer>."
+    ),
+}
 
-SYSTEM_PROMPT_BBOX = (
-    "You are a GUI grounding assistant. Given a screenshot and a user instruction, "
-    "briefly reason about the target UI element inside <think>...</think>, then output "
-    "the bounding box on the resized image inside <answer>bbox=[x1, y1, x2, y2]</answer>."
-)
-
-# Backward-compatible default alias (Point Grounding).
-SYSTEM_PROMPT = SYSTEM_PROMPT_POINT
+# Backward-compatible default alias (Fast Point Grounding).
+SYSTEM_PROMPT = _SYSTEM_PROMPTS[("point", "fast")]
 
 
-def get_system_prompt(target_mode: TargetFormat = "point") -> str:
-    """Return the system prompt aligned with ``target_mode`` ('point' or 'bbox')."""
-    if target_mode == "point":
-        return SYSTEM_PROMPT_POINT
-    if target_mode == "bbox":
-        return SYSTEM_PROMPT_BBOX
-    raise ValueError(f"Unsupported target_mode: {target_mode}")
+def get_system_prompt(
+    target_mode: TargetFormat = "point",
+    reasoning_mode: ReasoningMode = "fast",
+) -> str:
+    """Return the system prompt aligned with ``target_mode`` and ``reasoning_mode``."""
+    key = (target_mode, reasoning_mode)
+    if key not in _SYSTEM_PROMPTS:
+        raise ValueError(f"Unsupported prompt mode: target_mode={target_mode}, reasoning_mode={reasoning_mode}")
+    return _SYSTEM_PROMPTS[key]
+
+
+def _coarse_region_label(cx: float, cy: float, width: int, height: int) -> str:
+    """Describe coarse screen region (e.g. 'top-right') without leaking exact target pixels."""
+    rx = cx / max(width, 1)
+    ry = cy / max(height, 1)
+    v_pos = "top" if ry < 1 / 3 else ("middle" if ry < 2 / 3 else "bottom")
+    h_pos = "left" if rx < 1 / 3 else ("center" if rx < 2 / 3 else "right")
+    return "center" if (v_pos == "middle" and h_pos == "center") else f"{v_pos}-{h_pos}"
 
 
 @dataclass(frozen=True)
@@ -94,28 +117,34 @@ def build_sft_record(
     sample: RawGuiSample,
     max_pixels: int = DEFAULT_GUI_MAX_PIXELS,
     target_mode: TargetFormat = "point",
+    reasoning_mode: ReasoningMode = "fast",
 ) -> dict[str, Any]:
     """Build one ms-swift compatible multimodal SFT record."""
     _, (resized_w, resized_h), mapped_bbox = resolve_resized_bbox(sample, max_pixels=max_pixels)
     cx = round(0.5 * (mapped_bbox[0] + mapped_bbox[2]))
     cy = round(0.5 * (mapped_bbox[1] + mapped_bbox[3]))
-    system_prompt = get_system_prompt(target_mode)
+    system_prompt = get_system_prompt(target_mode, reasoning_mode)
 
     if target_mode == "point":
-        loc_desc = f"around ({cx}, {cy})"
         answer_str = f"click(point=[{cx}, {cy}])"
     elif target_mode == "bbox":
         x1, y1, x2, y2 = (round(v) for v in mapped_bbox)
-        loc_desc = f"within bounding box [{x1}, {y1}, {x2}, {y2}]"
         answer_str = f"bbox=[{x1}, {y1}, {x2}, {y2}]"
     else:
         raise ValueError(f"Unsupported target_mode: {target_mode}")
 
-    thought = sample.thought or (
-        f"The instruction asks for '{sample.instruction}'. "
-        f"Inspecting the UI layout on the {resized_w}x{resized_h} screen, the target element is located {loc_desc}."
-    )
-    response = f"<think>\n{thought}\n</think>\n<answer>\n{answer_str}\n</answer>"
+    if reasoning_mode == "fast":
+        response = f"<answer>\n{answer_str}\n</answer>"
+    elif reasoning_mode == "cot":
+        region = _coarse_region_label(cx, cy, resized_w, resized_h)
+        thought = sample.thought or (
+            f"The user wants to '{sample.instruction}'. "
+            f"Looking at the {region} region of the {resized_w}x{resized_h} interface, "
+            f"locate the matching UI control and return its coordinates."
+        )
+        response = f"<think>\n{thought}\n</think>\n<answer>\n{answer_str}\n</answer>"
+    else:
+        raise ValueError(f"Unsupported reasoning_mode: {reasoning_mode}")
 
     return {
         "id": sample.sample_id,
@@ -129,6 +158,7 @@ def build_sft_record(
             "resized_size": [resized_w, resized_h],
             "bbox": list(mapped_bbox),
             "target_mode": target_mode,
+            "reasoning_mode": reasoning_mode,
         },
     }
 
@@ -137,10 +167,11 @@ def build_rl_record(
     sample: RawGuiSample,
     max_pixels: int = DEFAULT_GUI_MAX_PIXELS,
     target_mode: TargetFormat = "point",
+    reasoning_mode: ReasoningMode = "fast",
 ) -> dict[str, Any]:
     """Build one EasyR1 / verl compatible RLVR prompt record."""
     _, (resized_w, resized_h), mapped_bbox = resolve_resized_bbox(sample, max_pixels=max_pixels)
-    system_prompt = get_system_prompt(target_mode)
+    system_prompt = get_system_prompt(target_mode, reasoning_mode)
     return {
         "id": sample.sample_id,
         "prompt": [
@@ -152,6 +183,7 @@ def build_rl_record(
             "bbox": list(mapped_bbox),
             "image_size": [resized_w, resized_h],
             "target_mode": target_mode,
+            "reasoning_mode": reasoning_mode,
         },
     }
 
@@ -232,13 +264,20 @@ def export_datasets(
     vis_dir: Path | None = None,
     max_pixels: int = DEFAULT_GUI_MAX_PIXELS,
     target_mode: TargetFormat = "point",
+    reasoning_mode: ReasoningMode = "fast",
 ) -> tuple[int, int, bool]:
     """Export SFT JSONL, RL JSONL (+ Parquet when pyarrow/fastparquet is installed), and overlays."""
     sft_jsonl_path.parent.mkdir(parents=True, exist_ok=True)
     rl_parquet_path.parent.mkdir(parents=True, exist_ok=True)
 
-    sft_rows = [build_sft_record(s, max_pixels=max_pixels, target_mode=target_mode) for s in samples]
-    rl_rows = [build_rl_record(s, max_pixels=max_pixels, target_mode=target_mode) for s in samples]
+    sft_rows = [
+        build_sft_record(s, max_pixels=max_pixels, target_mode=target_mode, reasoning_mode=reasoning_mode)
+        for s in samples
+    ]
+    rl_rows = [
+        build_rl_record(s, max_pixels=max_pixels, target_mode=target_mode, reasoning_mode=reasoning_mode)
+        for s in samples
+    ]
 
     with sft_jsonl_path.open("w", encoding="utf-8") as f:
         for row in sft_rows:
@@ -279,6 +318,7 @@ def main() -> None:
     parser.add_argument("--data-dir", type=Path, default=Path("data/samples"))
     parser.add_argument("--vis-out", type=Path, default=Path("debug_vis"))
     parser.add_argument("--target-mode", choices=["point", "bbox"], default="point")
+    parser.add_argument("--reasoning-mode", choices=["fast", "cot"], default="fast")
     args = parser.parse_args()
 
     if args.create_sample:
@@ -289,6 +329,7 @@ def main() -> None:
             rl_parquet_path=args.data_dir / "rl_smoke.parquet",
             vis_dir=args.vis_out,
             target_mode=args.target_mode,
+            reasoning_mode=args.reasoning_mode,
         )
         fmt = "Parquet+JSONL" if wrote_parquet else "JSONL (install pyarrow for Parquet)"
         print(f"Exported {n_sft} SFT rows, {n_rl} RL rows ({fmt}), and overlays in {args.vis_out}")

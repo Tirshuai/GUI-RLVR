@@ -26,7 +26,17 @@ if start in text and end in text:
     after = text.split(end, 1)[1].lstrip()
     text = (before + "\n\n" + after).strip() + "\n"
 elif start in text:
-    text = text.split(start, 1)[0].rstrip() + "\n"
+    # Legacy block without END marker: strip only the known GUI-RLVR lines instead of truncating EOF.
+    drop_prefixes = (
+        start,
+        "export CONDA_PKGS_DIRS=",
+        "export HF_HOME=",
+        "export MODELSCOPE_CACHE=",
+        "export PIP_CACHE_DIR=",
+        "export TMPDIR=",
+    )
+    kept = [line for line in text.splitlines() if not line.startswith(drop_prefixes)]
+    text = "\n".join(kept).strip() + "\n"
 p.write_text(text, encoding="utf-8")
 PY
 fi
