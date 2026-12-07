@@ -23,6 +23,9 @@ class TestPlugins(unittest.TestCase):
         self.assertIn("gui_binary", orms)
         self.assertIn("gui_distance_shaped", orms)
         self.assertIn("gui_format", orms)
+        # ms-swift 4.x instantiates registered ORM classes with `(args=args)` or `()`.
+        self.assertIsInstance(orms["gui_distance_shaped"], type)
+        orm_instance = orms["gui_distance_shaped"](args=None)
 
         sol = json.dumps(
             {
@@ -47,6 +50,7 @@ class TestPlugins(unittest.TestCase):
         self.assertGreater(shaped_scores[1], bin_scores[1])
         self.assertLess(shaped_scores[1], shaped_scores[0])
         self.assertEqual(fmt_scores, [1.0, 1.0, 0.0])
+        self.assertEqual(orm_instance(preds, [sol, sol, sol]), shaped_scores)
 
     def test_easyr1_plugin_batch_contract(self) -> None:
         gt = {

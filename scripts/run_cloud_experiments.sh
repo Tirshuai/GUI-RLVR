@@ -1,16 +1,23 @@
 #!/usr/bin/env bash
 # Unified cloud GPU launcher for Stage 1 (SFT) & Stage 2 (GRPO) experiments using ms-swift 4.x.
-# Supports VRAM_TIER=24g (default, safe for 1x 4090 24GB) or VRAM_TIER=48g (L40S / A6000 / 4090-48G):
-#   VRAM_TIER=24g bash scripts/run_cloud_experiments.sh sft
-#   VRAM_TIER=24g bash scripts/run_cloud_experiments.sh merge_sft <checkpoint_dir>
-#   VRAM_TIER=24g bash scripts/run_cloud_experiments.sh zero_rl_shaped
-#   VRAM_TIER=24g bash scripts/run_cloud_experiments.sh sft_grpo_shaped
+# Supports VRAM_TIER=24g (default, safe for 1x 4090 24GB), 32g (4080S 32GB), or 48g (L40S / A6000):
+#   VRAM_TIER=32g bash scripts/run_cloud_experiments.sh sft
+#   VRAM_TIER=32g bash scripts/run_cloud_experiments.sh merge_sft <checkpoint_dir>
+#   VRAM_TIER=32g bash scripts/run_cloud_experiments.sh zero_rl_shaped
+#   VRAM_TIER=32g bash scripts/run_cloud_experiments.sh sft_grpo_shaped
+# Optional overrides:
+#   USE_VLLM=true|false (default: false; avoids vllm<->transformers version mismatch)
+#   GRPO_MAX_STEPS=200  (default: 200; set -1 to run full num_train_epochs)
+#   GRPO_EVAL_STRATEGY=no|steps (default: no)
 set -euo pipefail
 
 STAGE="${1:?Usage: $0 <sft|merge_sft|zero_rl_binary|zero_rl_shaped|sft_grpo_binary|sft_grpo_shaped>}"
 VRAM_TIER="${VRAM_TIER:-24g}"
 BASE_MODEL="${BASE_MODEL:-/workspace/runtime/models/Qwen2.5-VL-3B-Instruct}"
 SFT_MERGED_MODEL="${SFT_MERGED_MODEL:-outputs/qwen25vl_3b_sft_merged}"
+USE_VLLM="${USE_VLLM:-false}"
+GRPO_MAX_STEPS="${GRPO_MAX_STEPS:-200}"
+GRPO_EVAL_STRATEGY="${GRPO_EVAL_STRATEGY:-no}"
 export MAX_PIXELS="${MAX_PIXELS:-1003520}"
 export PYTHONPATH="${PWD}/src:${PYTHONPATH:-}"
 
@@ -46,8 +53,22 @@ run_grpo() {
     local init_model="$1"
     local reward_func="$2"
     local out_dir="$3"
+    local -a vllm_flags=("--use_vllm" "${USE_VLLM}")
+    if [[ "${USE_VLLM}" == "true" ]]; then
+        vllm_flags+=(
+            "--vllm_mode" "colocate"
+            "--vllm_gpu_memory_utilization" "${VLLM_UTIL}"
+            "--sleep_level" "1"
+            "--offload_model" "true"
+            "--offload_optimizer" "true"
+        )
+    fi
+    local -a eval_flags=("--eval_strategy" "${GRPO_EVAL_STRATEGY}")
+    if [[ "${GRPO_EVAL_STRATEGY}" != "no" ]]; then
+        eval_flags+=("--eval_steps" "50")
+    fi
 
-    echo ">>> Launching GRPO (${reward_func}) [VRAM_TIER=${VRAM_TIER}, bs=${GRPO_BS}, G=${GRPO_NUM_GEN}, vllm_util=${VLLM_UTIL}]"
+    echo ">>> Launching GRPO (${reward_func}) [VRAM_TIER=${VRAM_TIER}, bs=${GRPO_BS}, G=${GRPO_NUM_GEN}, use_vllm=${USE_VLLM}, max_steps=${GRPO_MAX_STEPS}]"
     swift rlhf \
         --rlhf_type grpo \
         --model "${init_model}" \
@@ -58,13 +79,9 @@ run_grpo() {
         --val_dataset data/processed/guir1_rl_val_swift.jsonl \
         --external_plugins plugins/swift_gui_reward.py \
         --reward_funcs "${reward_func}" \
-        --use_vllm true \
-        --vllm_mode colocate \
-        --vllm_gpu_memory_utilization "${VLLM_UTIL}" \
-        --sleep_level 1 \
-        --offload_model true \
-        --offload_optimizer true \
-        --gc_collect_after_offload true \
+        "${vllm_flags[@]}" \
+        "${eval_flags[@]}" \
+        --max_steps "${GRPO_MAX_STEPS}" \
         --lora_rank 16 \
         --lora_alpha 32 \
         --target_modules all-linear \
@@ -79,7 +96,6 @@ run_grpo() {
         --learning_rate 1e-6 \
         --beta 0.04 \
         --logging_steps 5 \
-        --eval_steps 50 \
         --save_steps 50 \
         --save_total_limit 2 \
         --log_completions true \

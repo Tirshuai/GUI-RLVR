@@ -18,15 +18,24 @@ SFT阶段主要是学习语言模板，夯实模型基本的语言能力，指�
 
 > 另外，Base模型也出现了**Unfaithful CoT**现象。中间推理不正确但是保证了正确的结果，说明CoT没有很强的意义。另外CoT的模板也是存在一定程度的问题，仅仅是以强调问题为主的。
 
+
 ### 关于RL
 
+主要的目的是提升现有能力。一方面是奖励更加直接，看回答的准确性而不是语言的差距。另一方面也可以避免SFT的一个重要的劣势：灾难性遗忘。
 
-
-
-
-
-
-
+> 本次实验去掉了CoT，因为实际上是一个单步的推理，而对于多步推理GRPO的优势更为显现。尤其是在有效设计Reward Model的情况下。
+>
+> RM Design：
+>
+> 能不能写**过程性奖励**：其实就是 **ORM**与**PRM**的区别。
+>
+> 有明确判断结果的（代码，数学，以及GUI 定位这种），最好是Verifiable的Reward，奖励直接避免被hack，对CoT的要求主要在于引导模型完成任务而尽量不提供奖励。当然，在ORM + CoT的场景，最大的问题就在于Unfaithful CoT。
+>
+> 无CoT场景下单纯ORM很适合在本次任务中进行。（在Base上的实验也证明了这一点）
+>
+> PRM + CoT最大的问题就是过程中的Reward Hacking。
+>
+> **DAPO**：解决Long-CoT，对长度小于某个阈值的思考加一个固定惩罚，对长度大于某个阈值的加平滑惩罚。
 
 ## 1.数据处理PIPE
 
@@ -187,25 +196,22 @@ Icon类题目难度明显较大，主要原因是需要多Icon与文字之间的
 
 ## 4.GRPO 
 
-手写一个pytorch理解思路，然后再考虑用封装好的高性能工具用于租用的显卡上跑。
+写一个pytorch的GRPO理解思路，然后再考虑用封装好的高性能工具用于租用的显卡上跑。
 
 reward model 利用前面写好的 rewards.py
 
-
-
 ### 目标函数
 
-整个目标函数分为三个大块：
+整个目标函数分为三个大块：整体的计算是利用old policy生成的数据轨迹（也就是这里面的o都是old policy的采样），然后计算old policy, new policy, reference policy 在 tearcher forcing 计算方法下的 logp 与 logits.
 $$
 \mathcal{J}_{GRPO+Ent}(\theta)=\mathbb{E}_{\left[q\sim P(Q),\,\{o_i\}_{i=1}^{G}\sim\pi_{\theta_{old}}(O|q)\right]}\frac{1}{G}\sum_{i=1}^{G}\frac{1}{|o_i|}\sum_{t=1}^{|o_i|}\left\{\min\!\left[r_{i,t}\hat{A}_{i,t},\ \operatorname{clip}(r_{i,t},\,1-\varepsilon,\,1+\varepsilon)\hat{A}_{i,t}\right] - \beta\,\mathbb{D}_{KL}\!\left[\pi_{\theta}\,\|\,\pi_{ref}\right] + \alpha\,\mathcal{H}\!\left(\pi_{\theta}(\cdot \mid q, o_{i,<t})\right)\right\}
 $$
-
 
 第一部分是 **clipped ratio**目标，利用蒙特卡洛抽样，并使用组均值作为Baseline归一化后作为**Advantage**：
 $$
 \hat{A}_{i,t}=\tilde{r}_i=\frac{r_i-\operatorname{mean}(\mathbf{r})}{\operatorname{std}(\mathbf{r})},\qquad \mathbf{r}=\{r_1,r_2,\dots,r_G\}
 $$
-而 $r_i$ 就是**重要性采样**的比值
+而 $r_{i,t}$ 就是**重要性采样**的比值，第二个公式的$r_i$是reward。
 
 第二部分是与参考策略（SFT后的或者Base模型）的相对熵的相反数（“距离”越近，相对熵越小，相反数越大），避免偏移参考策略过大造成语言能力丧失等。
 
@@ -230,11 +236,17 @@ $$
 
 def build_completion_mask(comp_ids: torch.Tensor, eos_token_id: int) -> torch.Tensor:
     g, t_comp = comp_ids.shape
+    #设置标兵
     eos_idx = torch.full((g,), t_comp, dtype=torch.long, device=comp_ids.device) 
+    #得到哪些位置是<EOS>
     is_eos = comp_ids == eos_token_id 
+    #压到哪些行有<EOS>
     has_eos = is_eos.any(dim=1) 
+    #有<EOS>的行都要把第一个True（<EOS>位置拿到），argmax返回第一个最大值（0/1中1最大）
     eos_idx[has_eos] = is_eos[has_eos].int().argmax(dim=1) 
+    #向量化建立位置表（每行都是1，2，...）
     positions = torch.arange(t_comp, device=comp_ids.device).unsqueeze(0) 
+    #把<EOS>以及之前的都保留设置为1，后面的都设置为0.便于后面OUTPUT总Token数量。（长度归一化&组平均）
     return (positions <= eos_idx.unsqueeze(1)).float() 
 ```
 
@@ -258,13 +270,18 @@ def compute_token_logps_and_entropy(
     prompt_len: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     
+    #去掉前面Prompt的位置的logits
     start = 0 if logits.shape[1] == comp_ids.shape[1] + 1 else prompt_len - 1
     comp_logits = logits[:, start : start + comp_ids.shape[1], :]
+    
+    #对数概率（Vocabulary中每个token的）
     log_probs = F.log_softmax(comp_logits.float(), dim=-1)
+    
+    #对数概率，实际取出来的那个token的。这里维度转换需要注意。
     token_logps = torch.gather(log_probs, dim=-1, index=comp_ids.unsqueeze(-1)).squeeze(-1)
     
     probs = log_probs.exp()
-    entropy = -(probs * log_probs).sum(dim=-1)
+    entropy = -(probs * log_probs).sum(dim=-1) #顺便还可以计算出策略熵，增强探索。
 
     return token_logps, entropy
 
@@ -285,23 +302,124 @@ def compute_grpo_loss(
     kl_coef: float = 0.04,
 ) -> tuple[torch.Tensor, torch.Tensor]:
 
+    #计算重要性采样比值，以及组相对优势
     ratio = torch.exp(new_logps - old_logps)
     adv = advantages.unsqueeze(-1)
     surr1 = ratio * adv
     surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv
     
     pg_loss = -torch.min(surr1, surr2)
-
+    
+    #相对于参考策略的KL散度（K3估计器）
     log_ratio = ref_logps - new_logps
     kl = torch.exp(log_ratio) - log_ratio - 1.0
 
+    
     per_token_loss = pg_loss + kl_coef * kl
-    denom = completion_mask.sum().clamp(min=1.0)
+    denom = completion_mask.sum().clamp(min=1.0) #防止分母变成0
     loss = (per_token_loss * completion_mask).sum() / denom
     mean_kl = (kl * completion_mask).sum() / denom
 
     return loss, mean_kl
 ```
+
+## 5. 实验结果分析
+
+### 全量 `ScreenSpot-v2`（1,272 样本）主对比表
+
+| 模型版本 | 训练 / 评测条件 | 格式率 | Desktop | Mobile | Web | Text | Icon | **Overall** |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Base (Fast)` | 零样本, 4-bit | 97.64% | 81.74% (273/334) | 89.42% (448/501) | 76.43% (334/437) | 89.69% (644/718) | 74.19% (411/554) | **82.94% (1055/1272)** |
+| `SFT-only` | 250 steps, BF16 | **100.00%** | **83.53% (279/334)** | 89.22% (447/501) | 81.92% (358/437) | 90.25% (648/718) | **78.70% (436/554)** | **85.22% (1084/1272)** |
+| `SFT + GRPO (Shaped)` | +200 steps, BF16 | **100.00%** | 83.23% (278/334) | 89.42% (448/501) | **82.15% (359/437)** | 90.67% (651/718) | 78.34% (434/554) | **85.30% (1085/1272)** |
+| `Zero-RL (Shaped)` | 200 steps, 4-bit | 99.69% | 82.04% (274/334) | **90.42% (453/501)** | 81.46% (356/437) | **92.34% (663/718)** | 75.81% (420/554) | **85.14% (1083/1272)** |
+
+#### 细分平台 × 元素类型准确率（Text vs Icon 分化）
+
+| 模型版本 | Desktop Text | Desktop Icon | Mobile Text | Mobile Icon | Web Text | Web Icon |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Base (Fast)` | **92.27% (179/194)** | 67.14% (94/140) | 95.17% (276/290) | 81.52% (172/211) | 80.77% (189/234) | 71.43% (145/203) |
+| `SFT-only` | 90.72% (176/194) | **73.57% (103/140)** | 93.79% (272/290) | **82.94% (175/211)** | 85.47% (200/234) | **77.83% (158/203)** |
+| `SFT + GRPO (Shaped)` | 90.72% (176/194) | 72.86% (102/140) | 94.48% (274/290) | 82.46% (174/211) | 85.90% (201/234) | **77.83% (158/203)** |
+| `Zero-RL (Shaped)` | **92.27% (179/194)** | 67.86% (95/140) | **96.90% (281/290)** | 81.52% (172/211) | **86.75% (203/234)** | 75.37% (153/203) |
+
+**核心观察**：
+
+**1.SFT擅长快速补齐 Icon 短板**
+
+**2.Zero-RL擅长无损放大 Text 优势**
+
+### 逐样本翻转矩阵（灾难性遗忘 vs On-Policy 保真）
+
+对全量 1,272 条样本做逐题配对统计：
+
+| 对比组 (`A → B`) | 均正确 (`Both`) | **B 新修对 (`B_only`)** | **B 改错原对样本 (`A_only`)** | 均错误 (`Neither`) | 净变化 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `Base → SFT` | 985 | +99 | **-70** | 118 | +29 |
+| `Base → Zero-RL` | 1,050 | +33 | **-5** | 184 | +28 |
+| `SFT → SFT + GRPO` | 1,079 | +6 | -5 | 182 | +1 |
+| `SFT vs Zero-RL` | 1,009 | `Zero-RL_only = 74` | `SFT_only = 75` | 114 | -1 |
+
+1. **直接验证了“SFT 遗忘 vs RL 保真”假说**：
+   - `SFT` 通过离线交叉熵强拟合，虽然新学会 `99` 题（主要是 Icon），但也**覆盖退化了 `70` 条 Base 原先能做对的题**；
+   - `Zero-RL` 在 KL 约束下沿原策略分布做 on-policy 探索，几乎零遗忘（**仅改错 `5` 条 Base 正确样本**），稳健地把有效格式与决策边界往高精度区域推进。
+2. **揭示 3B 底座的隐藏能力上限（`91.04%`）**：
+   - `SFT` 与 `Zero-RL` 总体准确率仅差 `0.08%`，却各自独立答对对方做错的 **`75` 题与 `74` 题**；二者的 **Oracle 并集准确率达到 `1158 / 1272 = 91.04%`**。说明 3B 模型并未在 85% 耗尽表征能力，而是两种单一路线分别卡在了不同子能力的权衡上。
+
+---
+
+### 训练曲线与动态诊断（为何 `SFT + GRPO` 停滞在 `+0.08%`）
+
+从云端真实训练日志 `logging.jsonl` 抽取关键步数对比如下：
+
+#### `SFT`（`outputs/qwen25vl_3b_gui_sft_fast/.../logging.jsonl`）
+- `step 1/250`: `loss=0.8165`, `grad_norm=3.2348`
+- `step 60/250`: `loss=0.2969`, `grad_norm=0.7643`
+- `step 130/250`: `loss=0.2518`, `grad_norm=0.5634`
+- `step 250/250`: `loss=0.2064`, `grad_norm=0.5072`（格式率已收敛至 `100.00%`）
+
+#### `SFT + GRPO` vs `Zero-RL`（同样 `G=4, lr=1e-6, beta=0.04, max_steps=200`）
+
+| 训练步数 | `SFT+GRPO` Reward | `SFT+GRPO` Zero-Std 比例 | `SFT+GRPO` KL | `SFT+GRPO` GradNorm | `Zero-RL` Reward | `Zero-RL` Zero-Std 比例 | `Zero-RL` KL | `Zero-RL` GradNorm |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `1/200` | 0.9135 | **0.75** | 0.00000 | 0.2291 | 0.4467 | 0.25 | 0.00000 | 0.9442 |
+| `50/200` | 0.9362 | **0.70** | 0.00032 | 0.4796 | 0.5567 | 0.10 | 0.00136 | 0.6678 |
+| `100/200` | 0.8347 | **0.55** | 0.00026 | 0.2237 | 0.5784 | **0.05** | 0.00742 | 0.8426 |
+| `150/200` | 0.8746 | **0.60** | 0.00029 | 0.4934 | **0.7087** | 0.30 | **0.00925** | 1.0548 |
+| `200/200` | 0.9435 | **0.75** | 0.00017 | 0.2474 | 0.6514 | 0.20 | 0.00725 | 0.7581 |
+
+*(注：`SFT+GRPO` 在第 200 步验证集 eval 上同样测得 `eval_kl = 0.00043`、`eval_reward = 0.6625`、`eval_frac_reward_zero_std = 0.2788`。)*
+
+**归因结论**：
+1. **同分布饱和引发高比例零方差组（Zero-Variance Advantage）**：SFT 与 GRPO 复用了同一份 `GUI-R1-3K` 数据，SFT 起点在训练集上起步 `reward` 即达 `0.9135`，导致 **`55%~75%` 的采样组内 4 个回答得分几乎一致（`frac_reward_zero_std`）**，GRPO 归一化优势退化为 0，没有有效梯度。
+2. **KL 几乎未移动、格式红利已被 SFT 吃满**：200 步训练后 `SFT+GRPO` 相对 SFT 参考策略的 `kl` 仅在 `0.00017 ~ 0.00043` 量级（比 `Zero-RL` 小约 20 倍），权重几乎停在 SFT 原点；且 SFT 格式率已达 `100%`，不再存在从格式修复中获益的空间。
+
+---
+
+### 剩余错题误差拆解与下一步策略推导
+
+统计各模型在 `ScreenSpot-v2` 上剩余未命中样本的空间误差与目标尺寸特征：
+
+| 模型版本 | 总错题数 | 格式错误 (`!valid_format`) | 极近偏 (`dist < 0.05`) | 中距离 (`0.05 <= dist < 0.15`) | **远距离语义错 (`dist >= 0.15`)** | 归一化距离中位数 | **极小框 (`area < 0.2%`)** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Base (Fast)` | 217 | 27 (30无坐标) | 16 | 68 | 103 | 0.1710 | 66 |
+| `SFT-only` | 188 | **0** | 18 | 66 | 104 | 0.1855 | 61 |
+| `SFT + GRPO` | 187 | **0** | 16 | 67 | 104 | 0.1849 | 60 |
+| `Zero-RL` | 189 | 1 (4无坐标) | 16 | 68 | 101 | 0.1668 | 67 |
+
+1. **格式错误已被彻底解决**：从 Base 的 `27` 例非法格式（主要为网页端 HTML `<points>` 泄漏）降至 SFT 系列 `0` 例、Zero-RL `1` 例。
+2. **当前硬瓶颈集中在“语义级 Icon 识别”与“极小目标分辨率”**：
+   - 在 `SFT` 与 `Zero-RL` **共同错掉的 `114` 道硬难例**中，**`81` 题（`71.1%`）为 Icon 类型**（`web/icon=33`, `mobile/icon=25`, `desktop/icon=23`），而 Text 仅 `33` 题（`web/text=21`, `desktop/text=7`, `mobile/text=5`）；
+   - 约 **`32%~35%`（`60~67` 题）** 的错题对应目标面积不足整图的 `0.2%`，在 `MAX_PIXELS = 1003520` 下极小图标特征被过度压缩；
+   - 超过半数错题归一化中心距 `>= 0.15`（跨区域认错目标而非单纯边缘擦边）。
+
+### 策略
+
+**数据配比与 RL 选样**：在 SFT 阶段混入通用 OCR / Text Grounding Replay 数据防止遗忘那 `70` 条 Base 正确样本；在 SFT 后执行 GRPO 前先做 **Pass@K 难样本过滤**（剔除全对与全错组）并增大 `G=8`，消除 `zero_std` 瓶颈。
+
+**专攻 Icon 与小目标**：扩充带功能语义描述的桌面/网页 Icon 数据，并引入 **两阶段 `Crop & Zoom-in`（粗定位裁剪放大后再精点）**，突破单轮全局分辨率与单步动作空间的限制。
+
+
 
 
 
