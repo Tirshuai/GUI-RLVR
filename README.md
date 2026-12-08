@@ -3,6 +3,8 @@
 基于 `Qwen2.5-VL-3B-Instruct` 的图形界面定位（GUI Grounding）后训练研究与工程项目。
 项目完整实现了从 **数据预处理与动态分辨率坐标对齐 (`smart_resize`) → Cold-start SFT → 可验证奖励强化学习 GRPO (`ms-swift` + 自定义 ORM 插件) → `ScreenSpot-v2` 全量评测与误差归因** 的端到端链路，并附带单卡可运行的纯 PyTorch GRPO 实验脚本（`scripts/grpo_mini_lab.py`）。
 
+项目的设计详细记录放在docs/design_notes.md
+
 ---
 
 ## 核心实验结果（`ScreenSpot-v2` 全量 1,272 样本）
